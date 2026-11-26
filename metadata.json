@@ -1,0 +1,6 @@
+{
+  "name": "DriverBazar",
+  "description": "গাড়ি আপনার, চালক আমাদের খুঁজে দিন — Verified monthly and single-ride drivers for car owners across Dhaka and Bangladesh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
