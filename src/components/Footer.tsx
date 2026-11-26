@@ -1,5 +1,5 @@
 import React from 'react';
-import { Phone, Mail, MapPin, MessageCircle } from 'lucide-react';
+import { Phone, Mail, MapPin, MessageCircle, Globe, ExternalLink } from 'lucide-react';
 import { Language } from '../types';
 import { copy } from '../i18n/translations';
 
@@ -43,6 +43,17 @@ export const Footer: React.FC<FooterProps> = ({ lang, onOpenLegal }) => {
               <Mail className="w-4 h-4 text-[#F59E0B] shrink-0" />
               <a href="mailto:support@driverbazar.com.bd" className="hover:text-white">
                 {t.footer.email}
+              </a>
+            </p>
+            <p className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[#F59E0B] shrink-0" />
+              <a
+                href="https://driverbazar.netlify.app/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-white underline underline-offset-2"
+              >
+                https://driverbazar.netlify.app/
               </a>
             </p>
           </div>
@@ -133,6 +144,15 @@ export const Footer: React.FC<FooterProps> = ({ lang, onOpenLegal }) => {
               >
                 <MessageCircle className="w-3.5 h-3.5" />
                 <span>WhatsApp</span>
+              </a>
+              <a
+                href="https://driverbazar.netlify.app/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 rounded-lg bg-[#F59E0B] hover:bg-[#D97706] text-slate-950 hover:text-white inline-flex items-center gap-1.5 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'সাইট ভিজিট করুন' : 'Visit Website'}</span>
               </a>
             </div>
           </div>
