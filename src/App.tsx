@@ -19,6 +19,10 @@ import {
   getStoredSubscription,
   getStoredUser,
   loadDriversFromFirestore,
+  loadUserBookingsFromFirestore,
+  subscribeAuthChanges,
+  syncFirebaseUserProfile,
+  testConnection,
   toggleSavedDriver,
 } from './services/dataService';
 
@@ -49,9 +53,25 @@ export default function App() {
   const [legalTab, setLegalTab] = useState<'privacy' | 'terms' | null>(null);
 
   useEffect(() => {
+    testConnection();
     loadDriversFromFirestore().then((loaded) => {
       if (loaded.length > 0) setDrivers(loaded);
     });
+    const unsubscribe = subscribeAuthChanges(async (firebaseUser) => {
+      if (firebaseUser) {
+        try {
+          const synced = await syncFirebaseUserProfile(firebaseUser);
+          setUser(synced);
+          if (synced.subscribed) setIsSubscribed(true);
+          setSavedDriverIds(getSavedDriverIds());
+          const remoteBookings = await loadUserBookingsFromFirestore();
+          setBookings(remoteBookings);
+        } catch {
+          // Keep existing local state on transient sync error
+        }
+      }
+    });
+    return () => unsubscribe();
   }, []);
 
   const handleToggleSave = async (driverId: string) => {

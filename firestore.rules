@@ -2,65 +2,244 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
       return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    // Public read of verified driver profiles
-    match /drivers/{driverId} {
-      allow read: if true;
-      allow create, update: if isSignedIn();
-      allow delete: if false;
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'thafazzalislamthamed@gmail.com'
+      );
     }
 
-    // Public read of reviews, authenticated users can submit reviews
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'userType', 'subscribed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'phone', 'email', 'userType', 'subscribed', 'savedDriverIds', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 24))
+        && (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 120))
+        && data.userType in ['owner', 'driver']
+        && data.subscribed is bool
+        && (!data.keys().hasAny(['savedDriverIds']) || (
+          data.savedDriverIds is list && data.savedDriverIds.size() <= 50 &&
+          (data.savedDriverIds.size() == 0 || data.savedDriverIds[0] is string)
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['userId', 'amountBdt', 'method', 'accountLast4', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'amountBdt', 'method', 'accountLast4', 'status', 'createdAt'])
+        && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.amountBdt is number && data.amountBdt == 99
+        && data.method in ['bKash', 'Nagad', 'Card']
+        && data.accountLast4 is string && data.accountLast4.size() == 4
+        && data.status == 'active'
+        && data.createdAt == request.time;
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll(['userId', 'type', 'ownerName', 'ownerPhone', 'pickupLocation', 'carType', 'date', 'time', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'type', 'driverId', 'driverName', 'ownerName', 'ownerPhone', 'pickupLocation', 'destination', 'distanceKm', 'estimatedFare', 'carType', 'date', 'time', 'status', 'createdAt'])
+        && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.type in ['test-drive', 'single-ride', 'monthly-hire']
+        && (!data.keys().hasAny(['driverId']) || (data.driverId is string && data.driverId.size() <= 80))
+        && (!data.keys().hasAny(['driverName']) || (data.driverName is string && data.driverName.size() <= 80))
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+        && data.ownerPhone is string && data.ownerPhone.size() >= 6 && data.ownerPhone.size() <= 24
+        && data.pickupLocation is string && data.pickupLocation.size() >= 2 && data.pickupLocation.size() <= 200
+        && (!data.keys().hasAny(['destination']) || (data.destination is string && data.destination.size() <= 200))
+        && (!data.keys().hasAny(['distanceKm']) || (data.distanceKm is number && data.distanceKm >= 1 && data.distanceKm <= 500))
+        && (!data.keys().hasAny(['estimatedFare']) || (data.estimatedFare is number && data.estimatedFare >= 500 && data.estimatedFare <= 50000))
+        && data.carType in ['Sedan', 'SUV', 'Microbus', 'Pickup']
+        && data.date is string && data.date.size() >= 4 && data.date.size() <= 32
+        && data.time is string && data.time.size() >= 2 && data.time.size() <= 20
+        && data.status in ['Confirmed', 'Cancelled']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidJobPost(data) {
+      return data.keys().hasAll(['userId', 'ownerName', 'ownerPhone', 'carType', 'location', 'salary', 'workingHours', 'startDate', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'ownerName', 'ownerPhone', 'carType', 'location', 'salary', 'workingHours', 'startDate', 'notes', 'status', 'createdAt'])
+        && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+        && data.ownerPhone is string && data.ownerPhone.size() >= 6 && data.ownerPhone.size() <= 24
+        && data.carType in ['Sedan', 'SUV', 'Microbus', 'Pickup']
+        && data.location in ['Mirpur', 'Uttara', 'Dhanmondi', 'Gulshan', 'Banani', 'Mohammadpur', 'Bashundhara', 'Old Dhaka']
+        && data.salary is number && data.salary >= 10000 && data.salary <= 100000
+        && data.workingHours is string && data.workingHours.size() >= 2 && data.workingHours.size() <= 80
+        && data.startDate is string && data.startDate.size() >= 4 && data.startDate.size() <= 32
+        && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 400))
+        && data.status in ['open', 'filled']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDriverApplication(data) {
+      return data.keys().hasAll(['userId', 'fullName', 'phone', 'nidNumber', 'licenceNumber', 'experienceYears', 'carTypes', 'expectedSalary', 'areas', 'availability', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'fullName', 'phone', 'nidNumber', 'licenceNumber', 'experienceYears', 'previousEmployers', 'carTypes', 'expectedSalary', 'areas', 'availability', 'photoFileName', 'nidFileName', 'licenceFileName', 'status', 'createdAt'])
+        && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24
+        && data.nidNumber is string && data.nidNumber.size() >= 10 && data.nidNumber.size() <= 20
+        && data.licenceNumber is string && data.licenceNumber.size() >= 4 && data.licenceNumber.size() <= 40
+        && data.experienceYears is number && data.experienceYears >= 1 && data.experienceYears <= 50
+        && (!data.keys().hasAny(['previousEmployers']) || (data.previousEmployers is string && data.previousEmployers.size() <= 250))
+        && data.carTypes is list && data.carTypes.size() >= 1 && data.carTypes.size() <= 4 && data.carTypes[0] is string
+        && data.expectedSalary is number && data.expectedSalary >= 10000 && data.expectedSalary <= 100000
+        && data.areas is list && data.areas.size() >= 1 && data.areas.size() <= 8 && data.areas[0] is string
+        && data.availability in ['Available Now', 'Available This Week']
+        && (!data.keys().hasAny(['photoFileName']) || (data.photoFileName is string && data.photoFileName.size() <= 160))
+        && (!data.keys().hasAny(['nidFileName']) || (data.nidFileName is string && data.nidFileName.size() <= 160))
+        && (!data.keys().hasAny(['licenceFileName']) || (data.licenceFileName is string && data.licenceFileName.size() <= 160))
+        && data.status in ['pending', 'reviewed']
+        && data.createdAt == request.time;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['userId', 'driverId', 'ownerName', 'ownerArea', 'rating', 'commentBn', 'commentEn', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'driverId', 'ownerName', 'ownerArea', 'rating', 'commentBn', 'commentEn', 'createdAt'])
+        && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.driverId is string && isValidId(data.driverId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80
+        && data.ownerArea is string && data.ownerArea.size() >= 1 && data.ownerArea.size() <= 80
+        && data.rating is number && data.rating >= 1 && data.rating <= 5
+        && data.commentBn is string && data.commentBn.size() >= 2 && data.commentBn.size() <= 500
+        && data.commentEn is string && data.commentEn.size() >= 2 && data.commentEn.size() <= 500
+        && data.createdAt == request.time;
+    }
+
+    // Public verified driver profiles (non-PII summary)
+    match /drivers/{driverId} {
+      allow get: if isValidId(driverId);
+      allow list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(driverId);
+    }
+
+    // Public driver reviews, verified authenticated creation
     match /reviews/{reviewId} {
-      allow read: if true;
-      allow create: if isSignedIn()
-        && request.resource.data.rating >= 1
-        && request.resource.data.rating <= 5;
+      allow get: if isValidId(reviewId);
+      allow list: if true;
+      allow create: if isVerifiedUser()
+        && isValidId(reviewId)
+        && isValidReview(incoming());
       allow update, delete: if false;
     }
 
-    // User profile and favourites scoped to the authenticated user
+    // Private user profiles scoped strictly to the owner
     match /users/{userId} {
-      allow read, create, update: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'userType', 'subscribed', 'savedDriverIds', 'updatedAt'])
+        );
       allow delete: if false;
     }
 
-    // 99 BDT subscriptions scoped to authenticated subscriber
+    // 99 BDT subscriptions scoped to owner
     match /subscriptions/{subscriptionId} {
-      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow delete: if false;
+      allow get: if isSignedIn() && isValidId(subscriptionId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(subscriptionId)
+        && isValidSubscription(incoming());
+      allow update, delete: if false;
     }
 
-    // Test drive and single-ride bookings: authenticated write and owner read
+    // Bookings scoped to authenticated owner
     match /bookings/{bookingId} {
-      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(bookingId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && incoming().status == 'Confirmed'
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().status == 'Confirmed' && incoming().status == 'Cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+        );
       allow delete: if false;
     }
 
-    // Monthly driver job posts by car owners
+    // Monthly driver job posts scoped to authenticated owner
     match /jobPosts/{postId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(postId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(postId)
+        && isValidJobPost(incoming())
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(postId)
+        && isValidJobPost(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().status == 'open' && incoming().status == 'filled' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+        );
       allow delete: if false;
     }
 
-    // Driver onboarding applications
+    // Driver onboarding applications scoped to authenticated user
     match /driverApplications/{applicationId} {
-      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn();
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(applicationId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(applicationId)
+        && isValidDriverApplication(incoming())
+        && incoming().status == 'pending';
+      allow update: if isAdmin() && isValidId(applicationId) && isValidDriverApplication(incoming());
       allow delete: if false;
     }
   }

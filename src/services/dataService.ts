@@ -5,15 +5,19 @@ import {
   doc,
   setDoc,
   getDoc,
-  orderBy,
+  updateDoc,
+  getDocFromServer,
   query,
+  where,
+  orderBy,
   serverTimestamp,
 } from 'firebase/firestore';
 import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
+  GoogleAuthProvider,
+  signInWithPopup,
   signOut,
-  updateProfile,
+  onAuthStateChanged,
+  User,
 } from 'firebase/auth';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { auth, db, storage, isFirebaseConfigured } from '../../firebase.js';
@@ -27,6 +31,69 @@ import {
   UserAccount,
   UserRole,
 } from '../types';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
+      providerInfo:
+        auth?.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export async function testConnection(): Promise<void> {
+  if (!isFirebaseConfigured || !db) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
 
 const KEYS = {
   USER: 'driverbazar_user_v1',
@@ -57,11 +124,6 @@ function safeWrite<T>(key: string, value: T): void {
   }
 }
 
-function phoneToFirebaseEmail(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return `${digits}@phone.driverbazar.com.bd`;
-}
-
 export function getStoredUser(): UserAccount | null {
   return safeRead<UserAccount | null>(KEYS.USER, null);
 }
@@ -76,26 +138,103 @@ export function getSavedDriverIds(): string[] {
   return safeRead<string[]>(KEYS.SAVED, []);
 }
 
+export function subscribeAuthChanges(
+  callback: (firebaseUser: User | null) => void
+): () => void {
+  if (!isFirebaseConfigured || !auth) return () => {};
+  return onAuthStateChanged(auth, callback);
+}
+
+export async function syncFirebaseUserProfile(
+  firebaseUser: User,
+  preferredRole: UserRole = 'owner',
+  phoneInput?: string
+): Promise<UserAccount> {
+  const path = `users/${firebaseUser.uid}`;
+  const docRef = doc(db, 'users', firebaseUser.uid);
+  const localSaved = getSavedDriverIds().slice(0, 50);
+  const localSub = safeRead<boolean>(KEYS.SUBSCRIBED, false);
+
+  try {
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const data = snap.data();
+      const account: UserAccount = {
+        uid: firebaseUser.uid,
+        name: (data.name as string) || firebaseUser.displayName || 'DriverBazar User',
+        phone: (data.phone as string) || phoneInput || '',
+        email: firebaseUser.email || (data.email as string) || '',
+        role: ((data.userType as UserRole) || preferredRole),
+        subscribed: Boolean(data.subscribed) || localSub,
+      };
+      if (Array.isArray(data.savedDriverIds)) {
+        safeWrite(KEYS.SAVED, data.savedDriverIds);
+      }
+      if (account.subscribed) {
+        safeWrite(KEYS.SUBSCRIBED, true);
+      }
+      safeWrite(KEYS.USER, account);
+      return account;
+    }
+
+    const newAccount: UserAccount = {
+      uid: firebaseUser.uid,
+      name: firebaseUser.displayName || 'DriverBazar User',
+      phone: phoneInput?.trim() || '',
+      email: firebaseUser.email || '',
+      role: preferredRole,
+      subscribed: localSub,
+    };
+
+    const payload: Record<string, unknown> = {
+      uid: firebaseUser.uid,
+      name: newAccount.name.slice(0, 80),
+      userType: preferredRole,
+      subscribed: localSub,
+      savedDriverIds: localSaved,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (newAccount.phone) payload.phone = newAccount.phone.slice(0, 24);
+    if (newAccount.email) payload.email = newAccount.email.slice(0, 120);
+
+    await setDoc(docRef, payload);
+    safeWrite(KEYS.USER, newAccount);
+    return newAccount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loginWithGoogle(
+  role: UserRole = 'owner',
+  phone?: string
+): Promise<UserAccount> {
+  const provider = new GoogleAuthProvider();
+  const result = await signInWithPopup(auth, provider);
+  return syncFirebaseUserProfile(result.user, role, phone);
+}
+
 export async function toggleSavedDriver(driverId: string): Promise<string[]> {
   const current = getSavedDriverIds();
   const next = current.includes(driverId)
     ? current.filter((id) => id !== driverId)
     : [...current, driverId];
-  safeWrite(KEYS.SAVED, next);
+  const bounded = next.slice(0, 50);
+  safeWrite(KEYS.SAVED, bounded);
 
-  const user = getStoredUser();
-  if (isFirebaseConfigured && db && user) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const path = `users/${auth.currentUser.uid}`;
     try {
-      await setDoc(
-        doc(db, 'users', user.uid),
-        { savedDriverIds: next, updatedAt: serverTimestamp() },
-        { merge: true }
-      );
-    } catch {
-      // Keep local persistence active
+      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+        savedDriverIds: bounded,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
     }
   }
-  return next;
+  return bounded;
 }
 
 export async function activateSubscription(
@@ -116,25 +255,40 @@ export async function activateSubscription(
     };
     safeWrite(KEYS.USER, updatedUser);
 
-    const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(KEYS.USERS_DB, {});
-    if (usersDb[currentUser.phone]) {
+    const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(
+      KEYS.USERS_DB,
+      {}
+    );
+    if (currentUser.phone && usersDb[currentUser.phone]) {
       usersDb[currentUser.phone] = { ...usersDb[currentUser.phone], ...updatedUser };
       safeWrite(KEYS.USERS_DB, usersDb);
     }
   }
 
-  if (isFirebaseConfigured && db && auth?.currentUser) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const last4 = accountRef.replace(/\s+/g, '').slice(-4).padStart(4, '0');
+    const subPath = 'subscriptions';
     try {
-      await addDoc(collection(db, 'subscriptions'), {
+      await addDoc(collection(db, subPath), {
         userId: auth.currentUser.uid,
         amountBdt: 99,
         method,
-        accountRef: accountRef.slice(-4),
+        accountLast4: last4,
         status: 'active',
         createdAt: serverTimestamp(),
       });
-    } catch {
-      // Local state already persisted
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, subPath);
+    }
+
+    const userPath = `users/${auth.currentUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+        subscribed: true,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, userPath);
     }
   }
 
@@ -150,34 +304,10 @@ export async function registerUser(params: {
   const normalizedPhone = params.phone.trim();
   const existingSub = safeRead<boolean>(KEYS.SUBSCRIBED, false);
 
-  if (isFirebaseConfigured && auth && db) {
-    try {
-      const cred = await createUserWithEmailAndPassword(
-        auth,
-        phoneToFirebaseEmail(normalizedPhone),
-        params.password
-      );
-      await updateProfile(cred.user, { displayName: params.name.trim() });
-      const account: UserAccount = {
-        uid: cred.user.uid,
-        name: params.name.trim(),
-        phone: normalizedPhone,
-        role: params.role,
-        subscribed: existingSub,
-      };
-      await setDoc(doc(db, 'users', cred.user.uid), {
-        ...account,
-        createdAt: serverTimestamp(),
-      });
-      safeWrite(KEYS.USER, account);
-      return account;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Registration failed';
-      throw new Error(message);
-    }
-  }
-
-  const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(KEYS.USERS_DB, {});
+  const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(
+    KEYS.USERS_DB,
+    {}
+  );
   if (usersDb[normalizedPhone]) {
     throw new Error('This phone number is already registered. Please log in.');
   }
@@ -200,32 +330,10 @@ export async function loginUser(params: {
   password: string;
 }): Promise<UserAccount> {
   const normalizedPhone = params.phone.trim();
-
-  if (isFirebaseConfigured && auth && db) {
-    try {
-      const cred = await signInWithEmailAndPassword(
-        auth,
-        phoneToFirebaseEmail(normalizedPhone),
-        params.password
-      );
-      const snap = await getDoc(doc(db, 'users', cred.user.uid));
-      const data = snap.exists() ? snap.data() : null;
-      const account: UserAccount = {
-        uid: cred.user.uid,
-        name: data?.name || cred.user.displayName || 'DriverBazar User',
-        phone: data?.phone || normalizedPhone,
-        role: (data?.role as UserRole) || 'owner',
-        subscribed: Boolean(data?.subscribed) || safeRead<boolean>(KEYS.SUBSCRIBED, false),
-      };
-      safeWrite(KEYS.USER, account);
-      return account;
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Invalid phone or password';
-      throw new Error(message);
-    }
-  }
-
-  const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(KEYS.USERS_DB, {});
+  const usersDb = safeRead<Record<string, UserAccount & { password: string }>>(
+    KEYS.USERS_DB,
+    {}
+  );
   const found = usersDb[normalizedPhone];
   if (!found || found.password !== params.password) {
     throw new Error('Incorrect phone number or password. Please check and try again.');
@@ -239,7 +347,7 @@ export async function loginUser(params: {
 }
 
 export async function logoutUser(): Promise<void> {
-  if (isFirebaseConfigured && auth) {
+  if (isFirebaseConfigured && auth?.currentUser) {
     try {
       await signOut(auth);
     } catch {
@@ -251,6 +359,41 @@ export async function logoutUser(): Promise<void> {
 
 export function getBookings(): BookingRecord[] {
   return safeRead<BookingRecord[]>(KEYS.BOOKINGS, []);
+}
+
+export async function loadUserBookingsFromFirestore(): Promise<BookingRecord[]> {
+  const local = getBookings();
+  if (!isFirebaseConfigured || !db || !auth?.currentUser) return local;
+
+  const path = 'bookings';
+  try {
+    const q = query(collection(db, path), where('userId', '==', auth.currentUser.uid));
+    const snap = await getDocs(q);
+    if (snap.empty) return local;
+    const remote = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        type: data.type,
+        driverId: data.driverId,
+        driverName: data.driverName,
+        ownerName: data.ownerName,
+        ownerPhone: data.ownerPhone,
+        pickupLocation: data.pickupLocation,
+        destination: data.destination,
+        distanceKm: data.distanceKm,
+        estimatedFare: data.estimatedFare,
+        carType: data.carType,
+        date: data.date,
+        time: data.time,
+        status: data.status,
+        createdAt: new Date().toISOString(),
+      } as BookingRecord;
+    });
+    return remote.length > 0 ? remote : local;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
 }
 
 export async function createBooking(
@@ -266,15 +409,31 @@ export async function createBooking(
   const current = getBookings();
   safeWrite(KEYS.BOOKINGS, [record, ...current]);
 
-  if (isFirebaseConfigured && db && auth?.currentUser) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const path = 'bookings';
+    const payload: Record<string, unknown> = {
+      userId: auth.currentUser.uid,
+      type: booking.type,
+      ownerName: booking.ownerName.slice(0, 80),
+      ownerPhone: booking.ownerPhone.slice(0, 24),
+      pickupLocation: booking.pickupLocation.slice(0, 200),
+      carType: booking.carType,
+      date: booking.date.slice(0, 32),
+      time: booking.time.slice(0, 20),
+      status: 'Confirmed',
+      createdAt: serverTimestamp(),
+    };
+    if (booking.driverId) payload.driverId = booking.driverId.slice(0, 80);
+    if (booking.driverName) payload.driverName = booking.driverName.slice(0, 80);
+    if (booking.destination) payload.destination = booking.destination.slice(0, 200);
+    if (typeof booking.distanceKm === 'number') payload.distanceKm = booking.distanceKm;
+    if (typeof booking.estimatedFare === 'number') payload.estimatedFare = booking.estimatedFare;
+
     try {
-      await addDoc(collection(db, 'bookings'), {
-        ...record,
-        userId: auth.currentUser.uid,
-        createdAtServer: serverTimestamp(),
-      });
-    } catch {
-      // Local persistence already succeeded
+      const refDoc = await addDoc(collection(db, path), payload);
+      record.id = refDoc.id;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
     }
   }
   return record;
@@ -323,15 +482,29 @@ export async function createJobPost(
   const current = getJobPosts();
   safeWrite(KEYS.JOB_POSTS, [created, ...current]);
 
-  if (isFirebaseConfigured && db && auth?.currentUser) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const path = 'jobPosts';
+    const payload: Record<string, unknown> = {
+      userId: auth.currentUser.uid,
+      ownerName: post.ownerName.slice(0, 80),
+      ownerPhone: post.ownerPhone.slice(0, 24),
+      carType: post.carType,
+      location: post.location,
+      salary: post.salary,
+      workingHours: post.workingHours.slice(0, 80),
+      startDate: post.startDate.slice(0, 32),
+      status: 'open',
+      createdAt: serverTimestamp(),
+    };
+    if (post.notes && post.notes.trim()) {
+      payload.notes = post.notes.trim().slice(0, 400);
+    }
+
     try {
-      await addDoc(collection(db, 'jobPosts'), {
-        ...created,
-        userId: auth.currentUser.uid,
-        createdAtServer: serverTimestamp(),
-      });
-    } catch {
-      // Local persistence active
+      const docRef = await addDoc(collection(db, path), payload);
+      created.id = docRef.id;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
     }
   }
   return created;
@@ -346,21 +519,20 @@ export async function submitDriverApplication(
   files?: { photo?: File | null; nid?: File | null; licence?: File | null }
 ): Promise<DriverApplication> {
   const id = `DRV-APP-${Math.floor(10000 + Math.random() * 90000)}`;
-  let photoUrl: string | undefined;
 
-  if (isFirebaseConfigured && storage && files) {
+  if (isFirebaseConfigured && storage && auth?.currentUser && files) {
     const uploadAsset = async (file: File | null | undefined, folder: string) => {
       if (!file) return undefined;
-      const storageRef = ref(storage!, `driver-documents/${id}/${folder}-${file.name}`);
+      const storageRef = ref(storage, `driver-documents/${id}/${folder}-${file.name}`);
       await uploadBytes(storageRef, file);
       return getDownloadURL(storageRef);
     };
     try {
-      photoUrl = await uploadAsset(files.photo, 'photo');
+      await uploadAsset(files.photo, 'photo');
       await uploadAsset(files.nid, 'nid');
       await uploadAsset(files.licence, 'licence');
     } catch {
-      // Proceed cleanly with local metadata
+      // Storage bucket rules may restrict unauthenticated uploads; continue with metadata
     }
   }
 
@@ -372,16 +544,34 @@ export async function submitDriverApplication(
   const current = getDriverApplications();
   safeWrite(KEYS.APPLICATIONS, [application, ...current]);
 
-  if (isFirebaseConfigured && db) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const path = 'driverApplications';
+    const payload: Record<string, unknown> = {
+      userId: auth.currentUser.uid,
+      fullName: appData.fullName.slice(0, 80),
+      phone: appData.phone.slice(0, 24),
+      nidNumber: appData.nidNumber.slice(0, 20),
+      licenceNumber: appData.licenceNumber.slice(0, 40),
+      experienceYears: Math.max(1, Math.min(50, appData.experienceYears)),
+      carTypes: appData.carTypes.slice(0, 4),
+      expectedSalary: Math.max(10000, Math.min(100000, appData.expectedSalary)),
+      areas: appData.areas.slice(0, 8),
+      availability: appData.availability,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    };
+    if (appData.previousEmployers) {
+      payload.previousEmployers = appData.previousEmployers.slice(0, 250);
+    }
+    if (appData.photoFileName) payload.photoFileName = appData.photoFileName.slice(0, 160);
+    if (appData.nidFileName) payload.nidFileName = appData.nidFileName.slice(0, 160);
+    if (appData.licenceFileName) payload.licenceFileName = appData.licenceFileName.slice(0, 160);
+
     try {
-      await addDoc(collection(db, 'driverApplications'), {
-        ...application,
-        photoUrl: photoUrl || null,
-        userId: auth?.currentUser?.uid || null,
-        createdAtServer: serverTimestamp(),
-      });
-    } catch {
-      // Local persistence active
+      const refDoc = await addDoc(collection(db, path), payload);
+      application.id = refDoc.id;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
     }
   }
 
@@ -411,11 +601,15 @@ export async function loadDriversFromFirestore(): Promise<Driver[]> {
   const localDrivers = getMergedDrivers();
   if (!isFirebaseConfigured || !db) return localDrivers;
 
+  const path = 'drivers';
   try {
-    const q = query(collection(db, 'drivers'), orderBy('rating', 'desc'));
+    const q = query(collection(db, path), orderBy('rating', 'desc'));
     const snapshot = await getDocs(q);
     if (snapshot.empty) return localDrivers;
-    const remote = snapshot.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Driver, 'id'>) }));
+    const remote = snapshot.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<Driver, 'id'>),
+    }));
     return remote;
   } catch {
     return localDrivers;
@@ -436,16 +630,21 @@ export async function addDriverReview(
   currentMap[driverId] = [newReview, ...(currentMap[driverId] || [])];
   safeWrite(KEYS.REVIEWS, currentMap);
 
-  if (isFirebaseConfigured && db && auth?.currentUser) {
+  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+    const path = 'reviews';
     try {
-      await addDoc(collection(db, 'reviews'), {
-        driverId,
-        ...newReview,
+      await addDoc(collection(db, path), {
         userId: auth.currentUser.uid,
+        driverId: driverId.slice(0, 80),
+        ownerName: review.ownerName.slice(0, 80),
+        ownerArea: review.ownerArea.slice(0, 80),
+        rating: review.rating,
+        commentBn: review.commentBn.slice(0, 500),
+        commentEn: review.commentEn.slice(0, 500),
         createdAt: serverTimestamp(),
       });
-    } catch {
-      // Local persistence active
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
     }
   }
   return newReview;

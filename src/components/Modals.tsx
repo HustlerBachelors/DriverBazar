@@ -2,7 +2,13 @@ import React, { useState } from 'react';
 import { X, CheckCircle2, Lock, ShieldCheck, LogOut, Calendar, Heart } from 'lucide-react';
 import { BookingRecord, Language, UserAccount, UserRole } from '../types';
 import { copy } from '../i18n/translations';
-import { activateSubscription, loginUser, logoutUser, registerUser } from '../services/dataService';
+import {
+  activateSubscription,
+  loginUser,
+  loginWithGoogle,
+  logoutUser,
+  registerUser,
+} from '../services/dataService';
 
 interface AuthModalProps {
   open: boolean;
@@ -37,6 +43,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [loading, setLoading] = useState(false);
 
   if (!open) return null;
+
+  const handleGoogleLogin = async () => {
+    setError('');
+    setLoading(true);
+    try {
+      const account = await loginWithGoogle(role, phone);
+      onAuthChange(account);
+      onClose();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : lang === 'bn'
+          ? 'Google লগইন সম্পন্ন করা যায়নি।'
+          : 'Could not complete Google sign-in.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,7 +118,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               {user ? user.name : t.modals.authTitle}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {user ? `${user.phone} · ${user.role === 'owner' ? t.modals.roleOwner : t.modals.roleDriver}` : t.modals.authSubtitle}
+              {user
+                ? `${user.email || user.phone} · ${user.role === 'owner' ? t.modals.roleOwner : t.modals.roleDriver}`
+                : t.modals.authSubtitle}
             </p>
           </div>
           <button
@@ -174,35 +202,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Tabs */}
-            <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('login');
-                  setError('');
-                }}
-                className={`py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                  mode === 'login' ? 'bg-white text-[#0B5D3B] shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                {t.modals.loginTab}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('signup');
-                  setError('');
-                }}
-                className={`py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                  mode === 'signup' ? 'bg-white text-[#0B5D3B] shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                {t.modals.signupTab}
-              </button>
-            </div>
-
+          <div className="space-y-4">
             {/* Role Toggle */}
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -229,59 +229,112 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
             </div>
 
-            {error && <p className="text-xs font-semibold text-rose-700">{error}</p>}
+            {/* Firebase Google Sign-In */}
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              disabled={loading}
+              className="w-full py-3 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                <path fill="#34A853" d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.09.73-2.48 1.16-4.22 1.16-3.24 0-5.99-2.19-6.97-5.14H1.03v3.14C3.04 21.14 7.22 24 12 24Z" />
+                <path fill="#FBBC05" d="M5.03 14.01A7.2 7.2 0 0 1 4.65 12c0-.7.13-1.38.38-2.01V6.85H1.03A11.98 11.98 0 0 0 0 12c0 1.94.46 3.77 1.03 5.15l4-3.14Z" />
+                <path fill="#EA4335" d="M12 4.75c1.8 0 3.41.62 4.68 1.84l3.51-3.51C18.07 1.19 15.3 0 12 0 7.22 0 3.04 2.86 1.03 6.85l4 3.14C6.01 6.94 8.76 4.75 12 4.75Z" />
+              </svg>
+              <span>
+                {lang === 'bn' ? 'Google দিয়ে লগইন করুন' : 'Continue with Google'}
+              </span>
+            </button>
 
-            {mode === 'signup' && (
+            <div className="flex items-center gap-3 text-xs text-slate-400">
+              <div className="h-px flex-1 bg-slate-200" />
+              <span>{lang === 'bn' ? 'অথবা মোবাইল নম্বর দিয়ে' : 'or with phone'}</span>
+              <div className="h-px flex-1 bg-slate-200" />
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-3.5">
+              <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('login');
+                    setError('');
+                  }}
+                  className={`py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+                    mode === 'login' ? 'bg-white text-[#0B5D3B] shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  {t.modals.loginTab}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signup');
+                    setError('');
+                  }}
+                  className={`py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+                    mode === 'signup' ? 'bg-white text-[#0B5D3B] shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  {t.modals.signupTab}
+                </button>
+              </div>
+
+              {error && <p className="text-xs font-semibold text-rose-700">{error}</p>}
+
+              {mode === 'signup' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {t.modals.fullName}
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                    required
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {t.modals.fullName}
+                  {t.modals.phoneNumber}
                 </label>
                 <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="017XXXXXXXX"
                   className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
                   required
                 />
               </div>
-            )}
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.modals.phoneNumber}
-              </label>
-              <input
-                type="tel"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="017XXXXXXXX"
-                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
-                required
-              />
-            </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {t.modals.password}
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••"
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
+                  required
+                />
+              </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {t.modals.password}
-              </label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••"
-                className="w-full h-11 px-3 rounded-xl border border-slate-200 text-sm"
-                required
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-3 rounded-xl bg-[#0B5D3B] hover:bg-[#08472D] text-white text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
-            >
-              {mode === 'login' ? t.modals.submitLogin : t.modals.submitSignup}
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-3 rounded-xl bg-[#0B5D3B] hover:bg-[#08472D] text-white text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {mode === 'login' ? t.modals.submitLogin : t.modals.submitSignup}
+              </button>
+            </form>
+          </div>
         )}
       </div>
     </div>
