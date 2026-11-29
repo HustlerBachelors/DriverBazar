@@ -288,6 +288,8 @@ export const DriverDirectory: React.FC<DriverDirectoryProps> = ({
                       <img
                         src={drv.photo}
                         alt={drv.name}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover object-top"
                       />

@@ -1,26 +1,4 @@
-import {
-  collection,
-  addDoc,
-  getDocs,
-  doc,
-  setDoc,
-  getDoc,
-  updateDoc,
-  getDocFromServer,
-  query,
-  where,
-  orderBy,
-  serverTimestamp,
-} from 'firebase/firestore';
-import {
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut,
-  onAuthStateChanged,
-  User,
-} from 'firebase/auth';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { auth, db, storage, isFirebaseConfigured } from '../../firebase.js';
+import type { User } from 'firebase/auth';
 import { INITIAL_DRIVERS } from '../data/drivers';
 import {
   BookingRecord,
@@ -58,21 +36,46 @@ export interface FirestoreErrorInfo {
   };
 }
 
+let sdkPromise: Promise<{
+  firebase: typeof import('../../firebase.js');
+  firestore: typeof import('firebase/firestore');
+  firebaseAuth: typeof import('firebase/auth');
+  firebaseStorage: typeof import('firebase/storage');
+}> | null = null;
+
+async function getFirebaseSdk() {
+  if (!sdkPromise) {
+    sdkPromise = Promise.all([
+      import('../../firebase.js'),
+      import('firebase/firestore'),
+      import('firebase/auth'),
+      import('firebase/storage'),
+    ]).then(([firebase, firestore, firebaseAuth, firebaseStorage]) => ({
+      firebase,
+      firestore,
+      firebaseAuth,
+      firebaseStorage,
+    }));
+  }
+  return sdkPromise;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  currentUser?: User | null
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth?.currentUser?.uid,
-      email: auth?.currentUser?.email,
-      emailVerified: auth?.currentUser?.emailVerified,
-      isAnonymous: auth?.currentUser?.isAnonymous,
-      tenantId: auth?.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth?.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -85,9 +88,10 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<void> {
-  if (!isFirebaseConfigured || !db) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    const { firebase, firestore } = await getFirebaseSdk();
+    if (!firebase.isFirebaseConfigured || !firebase.db) return;
+    await firestore.getDocFromServer(firestore.doc(firebase.db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
@@ -141,8 +145,22 @@ export function getSavedDriverIds(): string[] {
 export function subscribeAuthChanges(
   callback: (firebaseUser: User | null) => void
 ): () => void {
-  if (!isFirebaseConfigured || !auth) return () => {};
-  return onAuthStateChanged(auth, callback);
+  let active = true;
+  let unsub: (() => void) | null = null;
+
+  getFirebaseSdk()
+    .then(({ firebase, firebaseAuth }) => {
+      if (!active || !firebase.isFirebaseConfigured || !firebase.auth) return;
+      unsub = firebaseAuth.onAuthStateChanged(firebase.auth, callback);
+    })
+    .catch(() => {
+      // Ignore lazy SDK init failure
+    });
+
+  return () => {
+    active = false;
+    if (unsub) unsub();
+  };
 }
 
 export async function syncFirebaseUserProfile(
@@ -150,13 +168,14 @@ export async function syncFirebaseUserProfile(
   preferredRole: UserRole = 'owner',
   phoneInput?: string
 ): Promise<UserAccount> {
+  const { firebase, firestore } = await getFirebaseSdk();
   const path = `users/${firebaseUser.uid}`;
-  const docRef = doc(db, 'users', firebaseUser.uid);
+  const docRef = firestore.doc(firebase.db, 'users', firebaseUser.uid);
   const localSaved = getSavedDriverIds().slice(0, 50);
   const localSub = safeRead<boolean>(KEYS.SUBSCRIBED, false);
 
   try {
-    const snap = await getDoc(docRef);
+    const snap = await firestore.getDoc(docRef);
     if (snap.exists()) {
       const data = snap.data();
       const account: UserAccount = {
@@ -164,7 +183,7 @@ export async function syncFirebaseUserProfile(
         name: (data.name as string) || firebaseUser.displayName || 'DriverBazar User',
         phone: (data.phone as string) || phoneInput || '',
         email: firebaseUser.email || (data.email as string) || '',
-        role: ((data.userType as UserRole) || preferredRole),
+        role: (data.userType as UserRole) || preferredRole,
         subscribed: Boolean(data.subscribed) || localSub,
       };
       if (Array.isArray(data.savedDriverIds)) {
@@ -192,17 +211,17 @@ export async function syncFirebaseUserProfile(
       userType: preferredRole,
       subscribed: localSub,
       savedDriverIds: localSaved,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: firestore.serverTimestamp(),
+      updatedAt: firestore.serverTimestamp(),
     };
     if (newAccount.phone) payload.phone = newAccount.phone.slice(0, 24);
     if (newAccount.email) payload.email = newAccount.email.slice(0, 120);
 
-    await setDoc(docRef, payload);
+    await firestore.setDoc(docRef, payload);
     safeWrite(KEYS.USER, newAccount);
     return newAccount;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, path, firebase.auth.currentUser);
   }
 }
 
@@ -210,8 +229,9 @@ export async function loginWithGoogle(
   role: UserRole = 'owner',
   phone?: string
 ): Promise<UserAccount> {
-  const provider = new GoogleAuthProvider();
-  const result = await signInWithPopup(auth, provider);
+  const { firebase, firebaseAuth } = await getFirebaseSdk();
+  const provider = new firebaseAuth.GoogleAuthProvider();
+  const result = await firebaseAuth.signInWithPopup(firebase.auth, provider);
   return syncFirebaseUserProfile(result.user, role, phone);
 }
 
@@ -223,16 +243,21 @@ export async function toggleSavedDriver(driverId: string): Promise<string[]> {
   const bounded = next.slice(0, 50);
   safeWrite(KEYS.SAVED, bounded);
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
-    const path = `users/${auth.currentUser.uid}`;
-    try {
-      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
-        savedDriverIds: bounded,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+  try {
+    const { firebase, firestore } = await getFirebaseSdk();
+    if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
+      const path = `users/${firebase.auth.currentUser.uid}`;
+      try {
+        await firestore.updateDoc(firestore.doc(firebase.db, 'users', firebase.auth.currentUser.uid), {
+          savedDriverIds: bounded,
+          updatedAt: firestore.serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path, firebase.auth.currentUser);
+      }
     }
+  } catch {
+    // Local persistence succeeded
   }
   return bounded;
 }
@@ -265,30 +290,31 @@ export async function activateSubscription(
     }
   }
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+  const { firebase, firestore } = await getFirebaseSdk();
+  if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
     const last4 = accountRef.replace(/\s+/g, '').slice(-4).padStart(4, '0');
     const subPath = 'subscriptions';
     try {
-      await addDoc(collection(db, subPath), {
-        userId: auth.currentUser.uid,
+      await firestore.addDoc(firestore.collection(firebase.db, subPath), {
+        userId: firebase.auth.currentUser.uid,
         amountBdt: 99,
         method,
         accountLast4: last4,
         status: 'active',
-        createdAt: serverTimestamp(),
+        createdAt: firestore.serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, subPath);
+      handleFirestoreError(error, OperationType.CREATE, subPath, firebase.auth.currentUser);
     }
 
-    const userPath = `users/${auth.currentUser.uid}`;
+    const userPath = `users/${firebase.auth.currentUser.uid}`;
     try {
-      await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+      await firestore.updateDoc(firestore.doc(firebase.db, 'users', firebase.auth.currentUser.uid), {
         subscribed: true,
-        updatedAt: serverTimestamp(),
+        updatedAt: firestore.serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, userPath);
+      handleFirestoreError(error, OperationType.UPDATE, userPath, firebase.auth.currentUser);
     }
   }
 
@@ -347,12 +373,13 @@ export async function loginUser(params: {
 }
 
 export async function logoutUser(): Promise<void> {
-  if (isFirebaseConfigured && auth?.currentUser) {
-    try {
-      await signOut(auth);
-    } catch {
-      // Ignore signout error
+  try {
+    const { firebase, firebaseAuth } = await getFirebaseSdk();
+    if (firebase.isFirebaseConfigured && firebase.auth?.currentUser) {
+      await firebaseAuth.signOut(firebase.auth);
     }
+  } catch {
+    // Ignore signout error
   }
   localStorage.removeItem(KEYS.USER);
 }
@@ -363,12 +390,16 @@ export function getBookings(): BookingRecord[] {
 
 export async function loadUserBookingsFromFirestore(): Promise<BookingRecord[]> {
   const local = getBookings();
-  if (!isFirebaseConfigured || !db || !auth?.currentUser) return local;
+  const { firebase, firestore } = await getFirebaseSdk();
+  if (!firebase.isFirebaseConfigured || !firebase.db || !firebase.auth?.currentUser) return local;
 
   const path = 'bookings';
   try {
-    const q = query(collection(db, path), where('userId', '==', auth.currentUser.uid));
-    const snap = await getDocs(q);
+    const q = firestore.query(
+      firestore.collection(firebase.db, path),
+      firestore.where('userId', '==', firebase.auth.currentUser.uid)
+    );
+    const snap = await firestore.getDocs(q);
     if (snap.empty) return local;
     const remote = snap.docs.map((d) => {
       const data = d.data();
@@ -392,7 +423,7 @@ export async function loadUserBookingsFromFirestore(): Promise<BookingRecord[]> 
     });
     return remote.length > 0 ? remote : local;
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    handleFirestoreError(error, OperationType.LIST, path, firebase.auth.currentUser);
   }
 }
 
@@ -409,10 +440,11 @@ export async function createBooking(
   const current = getBookings();
   safeWrite(KEYS.BOOKINGS, [record, ...current]);
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+  const { firebase, firestore } = await getFirebaseSdk();
+  if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
     const path = 'bookings';
     const payload: Record<string, unknown> = {
-      userId: auth.currentUser.uid,
+      userId: firebase.auth.currentUser.uid,
       type: booking.type,
       ownerName: booking.ownerName.slice(0, 80),
       ownerPhone: booking.ownerPhone.slice(0, 24),
@@ -421,7 +453,7 @@ export async function createBooking(
       date: booking.date.slice(0, 32),
       time: booking.time.slice(0, 20),
       status: 'Confirmed',
-      createdAt: serverTimestamp(),
+      createdAt: firestore.serverTimestamp(),
     };
     if (booking.driverId) payload.driverId = booking.driverId.slice(0, 80);
     if (booking.driverName) payload.driverName = booking.driverName.slice(0, 80);
@@ -430,10 +462,10 @@ export async function createBooking(
     if (typeof booking.estimatedFare === 'number') payload.estimatedFare = booking.estimatedFare;
 
     try {
-      const refDoc = await addDoc(collection(db, path), payload);
+      const refDoc = await firestore.addDoc(firestore.collection(firebase.db, path), payload);
       record.id = refDoc.id;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      handleFirestoreError(error, OperationType.CREATE, path, firebase.auth.currentUser);
     }
   }
   return record;
@@ -482,10 +514,11 @@ export async function createJobPost(
   const current = getJobPosts();
   safeWrite(KEYS.JOB_POSTS, [created, ...current]);
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+  const { firebase, firestore } = await getFirebaseSdk();
+  if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
     const path = 'jobPosts';
     const payload: Record<string, unknown> = {
-      userId: auth.currentUser.uid,
+      userId: firebase.auth.currentUser.uid,
       ownerName: post.ownerName.slice(0, 80),
       ownerPhone: post.ownerPhone.slice(0, 24),
       carType: post.carType,
@@ -494,17 +527,17 @@ export async function createJobPost(
       workingHours: post.workingHours.slice(0, 80),
       startDate: post.startDate.slice(0, 32),
       status: 'open',
-      createdAt: serverTimestamp(),
+      createdAt: firestore.serverTimestamp(),
     };
     if (post.notes && post.notes.trim()) {
       payload.notes = post.notes.trim().slice(0, 400);
     }
 
     try {
-      const docRef = await addDoc(collection(db, path), payload);
+      const docRef = await firestore.addDoc(firestore.collection(firebase.db, path), payload);
       created.id = docRef.id;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      handleFirestoreError(error, OperationType.CREATE, path, firebase.auth.currentUser);
     }
   }
   return created;
@@ -519,20 +552,24 @@ export async function submitDriverApplication(
   files?: { photo?: File | null; nid?: File | null; licence?: File | null }
 ): Promise<DriverApplication> {
   const id = `DRV-APP-${Math.floor(10000 + Math.random() * 90000)}`;
+  const { firebase, firestore, firebaseStorage } = await getFirebaseSdk();
 
-  if (isFirebaseConfigured && storage && auth?.currentUser && files) {
+  if (firebase.isFirebaseConfigured && firebase.storage && firebase.auth?.currentUser && files) {
     const uploadAsset = async (file: File | null | undefined, folder: string) => {
       if (!file) return undefined;
-      const storageRef = ref(storage, `driver-documents/${id}/${folder}-${file.name}`);
-      await uploadBytes(storageRef, file);
-      return getDownloadURL(storageRef);
+      const storageRef = firebaseStorage.ref(
+        firebase.storage,
+        `driver-documents/${id}/${folder}-${file.name}`
+      );
+      await firebaseStorage.uploadBytes(storageRef, file);
+      return firebaseStorage.getDownloadURL(storageRef);
     };
     try {
       await uploadAsset(files.photo, 'photo');
       await uploadAsset(files.nid, 'nid');
       await uploadAsset(files.licence, 'licence');
     } catch {
-      // Storage bucket rules may restrict unauthenticated uploads; continue with metadata
+      // Continue cleanly with metadata
     }
   }
 
@@ -544,10 +581,10 @@ export async function submitDriverApplication(
   const current = getDriverApplications();
   safeWrite(KEYS.APPLICATIONS, [application, ...current]);
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+  if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
     const path = 'driverApplications';
     const payload: Record<string, unknown> = {
-      userId: auth.currentUser.uid,
+      userId: firebase.auth.currentUser.uid,
       fullName: appData.fullName.slice(0, 80),
       phone: appData.phone.slice(0, 24),
       nidNumber: appData.nidNumber.slice(0, 20),
@@ -558,7 +595,7 @@ export async function submitDriverApplication(
       areas: appData.areas.slice(0, 8),
       availability: appData.availability,
       status: 'pending',
-      createdAt: serverTimestamp(),
+      createdAt: firestore.serverTimestamp(),
     };
     if (appData.previousEmployers) {
       payload.previousEmployers = appData.previousEmployers.slice(0, 250);
@@ -568,10 +605,10 @@ export async function submitDriverApplication(
     if (appData.licenceFileName) payload.licenceFileName = appData.licenceFileName.slice(0, 160);
 
     try {
-      const refDoc = await addDoc(collection(db, path), payload);
+      const refDoc = await firestore.addDoc(firestore.collection(firebase.db, path), payload);
       application.id = refDoc.id;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      handleFirestoreError(error, OperationType.CREATE, path, firebase.auth.currentUser);
     }
   }
 
@@ -599,12 +636,16 @@ export function getMergedDrivers(): Driver[] {
 
 export async function loadDriversFromFirestore(): Promise<Driver[]> {
   const localDrivers = getMergedDrivers();
-  if (!isFirebaseConfigured || !db) return localDrivers;
-
-  const path = 'drivers';
   try {
-    const q = query(collection(db, path), orderBy('rating', 'desc'));
-    const snapshot = await getDocs(q);
+    const { firebase, firestore } = await getFirebaseSdk();
+    if (!firebase.isFirebaseConfigured || !firebase.db) return localDrivers;
+
+    const path = 'drivers';
+    const q = firestore.query(
+      firestore.collection(firebase.db, path),
+      firestore.orderBy('rating', 'desc')
+    );
+    const snapshot = await firestore.getDocs(q);
     if (snapshot.empty) return localDrivers;
     const remote = snapshot.docs.map((d) => ({
       id: d.id,
@@ -630,21 +671,22 @@ export async function addDriverReview(
   currentMap[driverId] = [newReview, ...(currentMap[driverId] || [])];
   safeWrite(KEYS.REVIEWS, currentMap);
 
-  if (isFirebaseConfigured && db && auth?.currentUser?.emailVerified) {
+  const { firebase, firestore } = await getFirebaseSdk();
+  if (firebase.isFirebaseConfigured && firebase.db && firebase.auth?.currentUser?.emailVerified) {
     const path = 'reviews';
     try {
-      await addDoc(collection(db, path), {
-        userId: auth.currentUser.uid,
+      await firestore.addDoc(firestore.collection(firebase.db, path), {
+        userId: firebase.auth.currentUser.uid,
         driverId: driverId.slice(0, 80),
         ownerName: review.ownerName.slice(0, 80),
         ownerArea: review.ownerArea.slice(0, 80),
         rating: review.rating,
         commentBn: review.commentBn.slice(0, 500),
         commentEn: review.commentEn.slice(0, 500),
-        createdAt: serverTimestamp(),
+        createdAt: firestore.serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      handleFirestoreError(error, OperationType.CREATE, path, firebase.auth.currentUser);
     }
   }
   return newReview;

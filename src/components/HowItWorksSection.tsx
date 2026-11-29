@@ -56,6 +56,8 @@ export const HowItWorksSection: React.FC<HowItWorksSectionProps> = ({ lang, onOp
               <img
                 src={TEST_DRIVE_IMAGE}
                 alt="Car owner evaluating a verified driver during a Dhaka drive"
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setImgError(true)}
                 className="w-full h-full object-cover"

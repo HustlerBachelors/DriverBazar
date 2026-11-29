@@ -88,6 +88,8 @@ export const SingleRideSection: React.FC<SingleRideSectionProps> = ({
                 <img
                   src={EVENING_RIDE_IMAGE}
                   alt="Driver arriving in Banani Dhaka for single ride"
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
                   onError={() => setImgError(true)}
                   className="w-full h-64 object-cover"
@@ -125,6 +127,8 @@ export const SingleRideSection: React.FC<SingleRideSectionProps> = ({
                         <img
                           src={drv.photo}
                           alt={drv.name}
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="w-11 h-11 rounded-full object-cover object-top shrink-0 border border-slate-200"
                         />
